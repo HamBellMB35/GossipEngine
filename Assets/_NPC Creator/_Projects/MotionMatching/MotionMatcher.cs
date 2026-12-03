@@ -18,9 +18,20 @@ namespace TownsPeople.MotionMatching
         private readonly float[] _normalizedQuery;
         private readonly string[][] _clipTags; // The parsed tags of each clip, or null when the clip has none.
         private readonly bool[] _poseAllowed;  // Whether each pose may currently be chosen, depending on the active tags.
+        private bool[] _clipAllowed;         // Whether each clip is allowed right now, by the active tags.
+        private float _oneShotTailSeconds;   // How much of the end of every one-shot clip is kept out of the search.
+        private readonly bool[] _clipLoops;  // Whether each clip loops, so it can hold a state like standing or walking.
+        private readonly bool[] _clipIsIdle; // Whether each clip is a looping clip where the character just stands.
+        private int _preferredIdleClip = -1; // The one idle clip allowed to play, or -1 when any idle may be picked.
 
         /// <summary>The database this matcher searches.</summary>
         public MotionDatabase Database => _database;
+
+        /// <summary>
+        /// While this is on, only poses from looping clips can be chosen. A one-shot clip can't hold a state,
+        /// so when the character is leaving one (it's running out, or no longer allowed) the next stop has to be a loop.
+        /// </summary>
+        public bool LoopingOnly { get; set; }
 
         public MotionMatcher(MotionDatabase database)
         {
@@ -51,6 +62,25 @@ namespace TownsPeople.MotionMatching
                 string[] parts = rawTags.Split(',');
                 for (int j = 0; j < parts.Length; j++) parts[j] = parts[j].Trim();
                 _clipTags[i] = parts;
+            }
+
+            // We also note which clips loop, because the search sometimes has to land on a loop and nothing else.
+            _clipLoops = new bool[clipCount];
+            for (int i = 0; i < clipCount; i++) _clipLoops[i] = database.Clips[i].Loop;
+
+            // A looping clip where the hips hardly move along the ground is an idle, and we spot those by averaging the hips speed over each clip's poses.
+            _clipIsIdle = new bool[clipCount];
+            float[] rawFeatures = database.RawFeatures;
+            for (int i = 0; i < clipCount; i++)
+            {
+                if (!_clipLoops[i] || _clipFirstPose[i] < 0) continue;
+                float speedSum = 0f;
+                for (int p = _clipFirstPose[i]; p < _clipFirstPose[i] + _clipPoseCount[i]; p++)
+                {
+                    int hips = p * _dimension + MotionFeatureLayout.HipsVelocityStart;
+                    speedSum += Mathf.Sqrt(rawFeatures[hips] * rawFeatures[hips] + rawFeatures[hips + 2] * rawFeatures[hips + 2]);
+                }
+                _clipIsIdle[i] = speedSum / _clipPoseCount[i] < 0.2f;
             }
 
             // At the start no tag is active, so only the untagged clips are allowed.
@@ -93,9 +123,81 @@ namespace TownsPeople.MotionMatching
                 }
             }
 
-            // Then every pose simply copies the answer of the clip it belongs to.
+            // We keep the answer, because the tail setting below needs it again later.
+            _clipAllowed = clipAllowed;
+            RefreshPoseAllowed();
+        }
+
+        /// <summary>
+        /// We keep the last stretch of every one-shot clip out of the search. Landing there would mean
+        /// the clip runs out almost at once, and the search would hop from one clip's tail to the next
+        /// again and again, which shows up as jitter while standing still.
+        /// </summary>
+        public void SetOneShotTail(float seconds)
+        {
+            _oneShotTailSeconds = Mathf.Max(0f, seconds);
+            RefreshPoseAllowed();
+        }
+
+        /// <summary>Whether this clip is a looping clip where the character just stands, which is what counts as an idle.</summary>
+        public bool IsIdleClip(int clipIndex)
+        {
+            return clipIndex >= 0 && clipIndex < _clipIsIdle.Length && _clipIsIdle[clipIndex];
+        }
+
+        /// <summary>The idle clip the character was told to stand in, or -1 when any idle may be picked.</summary>
+        public int PreferredIdleClip => _preferredIdleClip;
+
+        /// <summary>
+        /// We pick a pose that stands for "just standing here": the first pose of the chosen idle, or else of the first idle in the
+        /// list. The very first search borrows its body features from this pose, so the character never begins inside a turn clip.
+        /// </summary>
+        public int StandingPose()
+        {
+            int clip = _preferredIdleClip;
+            if (clip < 0)
+            {
+                for (int i = 0; i < _clipIsIdle.Length; i++)
+                    if (_clipIsIdle[i] && _clipAllowed[i]) { clip = i; break; }
+            }
+            return clip >= 0 ? _clipFirstPose[clip] : 0;
+        }
+
+        /// <summary>Whether a clip carries the given tag, ignoring upper and lower case.</summary>
+        public bool ClipHasTag(int clipIndex, string tag)
+        {
+            if (clipIndex < 0 || clipIndex >= _clipTags.Length || _clipTags[clipIndex] == null) return false;
+            foreach (string own in _clipTags[clipIndex])
+                if (string.Equals(own, tag, System.StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// We choose the one idle the character is allowed to stand in. Every other idle is left out of the search,
+        /// so whenever the character comes to rest it settles into this one. Passing -1 lets any idle be picked again.
+        /// </summary>
+        public void SetPreferredIdle(int clipIndex)
+        {
+            _preferredIdleClip = clipIndex;
+            RefreshPoseAllowed();
+        }
+
+        // Every pose is allowed when its clip is allowed, unless it sits in the tail of a one-shot clip or belongs to an idle we aren't using.
+        private void RefreshPoseAllowed()
+        {
             MotionDatabase.PoseInfo[] poses = _database.Poses;
-            for (int p = 0; p < poses.Length; p++) _poseAllowed[p] = clipAllowed[poses[p].ClipIndex];
+            for (int p = 0; p < poses.Length; p++)
+            {
+                int clip = poses[p].ClipIndex;
+                bool allowed = _clipAllowed[clip];
+                if (allowed && _preferredIdleClip >= 0 && _clipIsIdle[clip] && clip != _preferredIdleClip) allowed = false;
+                if (allowed && !_database.Clips[clip].Loop)
+                {
+                    float clipSeconds = _clipPoseCount[clip] / _database.SampleRate;
+                    if (poses[p].Time > clipSeconds - _oneShotTailSeconds) allowed = false;
+                }
+                _poseAllowed[p] = allowed;
+            }
         }
 
         /// <summary>We turn "this clip at this time" into the index of the matching baked pose, or -1 if the clip has none.</summary>
@@ -154,6 +256,30 @@ namespace TownsPeople.MotionMatching
             _database.NormalizeQuery(_rawQuery, _normalizedQuery);
         }
 
+        /// <summary>Whether the search may currently choose this pose, which is false for a clip hidden by the tags or a one-shot clip's tail.</summary>
+        public bool IsPoseAllowed(int poseIndex)
+        {
+            return poseIndex >= 0 && poseIndex < _poseAllowed.Length && _poseAllowed[poseIndex];
+        }
+
+        /// <summary>
+        /// We measure how far one pose is from the query we built last, with the very same sum
+        /// the search uses. The player compares this with the best cost, to see whether jumping
+        /// would actually gain anything.
+        /// </summary>
+        public float CostOf(int poseIndex)
+        {
+            float[] search = _database.SearchFeatures;
+            int offset = poseIndex * _dimension;
+            float cost = 0f;
+            for (int d = 0; d < _dimension; d++)
+            {
+                float diff = search[offset + d] - _normalizedQuery[d];
+                cost += diff * diff;
+            }
+            return cost;
+        }
+
         /// <summary>
         /// We scan every pose and keep the one with the smallest squared distance to the query.
         /// The pose we're already playing gets its cost multiplied by continuityFactor (below 1),
@@ -162,6 +288,7 @@ namespace TownsPeople.MotionMatching
         public int FindBest(int currentPoseIndex, float continuityFactor, out float bestCost)
         {
             float[] search = _database.SearchFeatures;
+            MotionDatabase.PoseInfo[] poses = _database.Poses;
             int poseCount = _database.PoseCount;
             int bestIndex = -1;
             bestCost = float.MaxValue;
@@ -170,6 +297,9 @@ namespace TownsPeople.MotionMatching
             {
                 // Poses from clips whose style isn't active right now are skipped completely.
                 if (!_poseAllowed[p]) continue;
+
+                // When we have to land on a loop, poses from one-shot clips are skipped as well.
+                if (LoopingOnly && !_clipLoops[poses[p].ClipIndex]) continue;
 
                 // The current pose is allowed a bit more slack, so we shrink the best cost it has to beat the others by.
                 float limit = (p == currentPoseIndex) ? bestCost / Mathf.Max(0.01f, continuityFactor) : bestCost;

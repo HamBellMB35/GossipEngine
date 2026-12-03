@@ -1,0 +1,17 @@
+{
+    "name": "TownsPeople.MotionMatching.Samples",
+    "rootNamespace": "TownsPeople.MotionMatching.Samples",
+    "references": [
+        "TownsPeople.MotionMatching",
+        "Unity.InputSystem"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

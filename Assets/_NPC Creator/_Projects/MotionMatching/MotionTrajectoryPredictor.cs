@@ -88,5 +88,66 @@ namespace TownsPeople.MotionMatching
                 }
             }
         }
+
+        /// <summary>
+        /// This is the prediction for a character that faces one way and moves another, like a player strafing with the mouse
+        /// aiming. The facing stays exactly as it is, because the body is turned separately, and the path runs along the
+        /// wished move direction at a speed that eases toward the wished speed. Like Predict, it only writes the trajectory numbers.
+        /// </summary>
+        public static void PredictStrafing(
+            Vector3 currentForward, float currentSpeed,
+            Vector3 moveDirection, float desiredSpeed,
+            float acceleration,
+            float[] trajectoryTimes, float[] destination)
+        {
+            int pointCount = trajectoryTimes.Length;
+            if (pointCount == 0) return;
+
+            // Both vectors are flattened onto the ground, and with no move direction we simply stand still.
+            currentForward.y = 0f;
+            moveDirection.y = 0f;
+            currentForward = currentForward.sqrMagnitude < 1e-6f ? Vector3.forward : currentForward.normalized;
+            if (moveDirection.sqrMagnitude < 1e-6f)
+            {
+                moveDirection = currentForward;
+                desiredSpeed = 0f;
+            }
+            else
+            {
+                moveDirection.Normalize();
+            }
+
+            // Everything is written in character space, so the facing always comes out as straight ahead.
+            Quaternion inverseYaw = Quaternion.Inverse(Quaternion.LookRotation(currentForward, Vector3.up));
+            Vector3 localHeading = inverseYaw * currentForward;
+
+            Vector3 position = Vector3.zero;
+            float speed = currentSpeed;
+            float elapsed = 0f;
+            int nextPoint = 0;
+            float lastTime = trajectoryTimes[pointCount - 1];
+
+            while (nextPoint < pointCount && elapsed < lastTime + StepSeconds)
+            {
+                elapsed += StepSeconds;
+                speed = Mathf.MoveTowards(speed, desiredSpeed, acceleration * StepSeconds);
+                position += moveDirection * (speed * StepSeconds);
+
+                while (nextPoint < pointCount && elapsed >= trajectoryTimes[nextPoint] - StepSeconds * 0.5f)
+                {
+                    Vector3 localPosition = inverseYaw * position;
+
+                    int posIndex = MotionFeatureLayout.TrajectoryPositionStart + nextPoint * MotionFeatureLayout.FloatsPerTrajectoryPoint;
+                    destination[posIndex] = localPosition.x;
+                    destination[posIndex + 1] = localPosition.z;
+
+                    int dirIndex = MotionFeatureLayout.TrajectoryDirectionsStart(pointCount) + nextPoint * MotionFeatureLayout.FloatsPerTrajectoryPoint;
+                    destination[dirIndex] = localHeading.x;
+                    destination[dirIndex + 1] = localHeading.z;
+
+                    nextPoint++;
+                }
+            }
+        }
     }
 }

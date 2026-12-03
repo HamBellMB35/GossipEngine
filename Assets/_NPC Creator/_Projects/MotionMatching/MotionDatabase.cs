@@ -14,7 +14,7 @@ namespace TownsPeople.MotionMatching
     /// that we multiply by the group weight, divided by the square root of how many numbers the
     /// group has, so a group doesn't win just because it has more numbers.
     /// </summary>
-    [CreateAssetMenu(fileName = "NewMotionDatabase", menuName = "TownsPeople Creator/Motion Matching/Motion Database")]
+    [CreateAssetMenu(fileName = "NewMotionDatabase", menuName = "Motion Matching/Motion Database")]
     public class MotionDatabase : ScriptableObject
     {
         /// <summary>One source clip, plus whether it repeats.</summary>

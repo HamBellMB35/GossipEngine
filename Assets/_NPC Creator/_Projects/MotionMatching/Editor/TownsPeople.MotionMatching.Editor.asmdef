@@ -1,0 +1,18 @@
+{
+    "name": "TownsPeople.MotionMatching.Editor",
+    "rootNamespace": "TownsPeople.MotionMatching.EditorTools",
+    "references": [
+        "TownsPeople.MotionMatching"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

@@ -65499,7 +65499,7 @@ MonoBehaviour:
   m_GameObject: {fileID: 2056667549}
   m_Enabled: 1
   m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: e19f9d25ae0bc624e9ebc02ffd874c07, type: 3}
+  m_Script: {fileID: 11500000, guid: dfce4747de1259749856d128affab873, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::TownsPeople.MotionMatching.MotionMatchingSearchTester
   _database: {fileID: 11400000, guid: b7bb17573e9b2c54aa77c14da93199a0, type: 2}
@@ -65509,8 +65509,9 @@ MonoBehaviour:
   _turnTime: 0.5
   _turnRate: 240
   _searchInterval: 0.1
-  _continuityFactor: 0.5
-  _minClipSwitchInterval: 0.6
+  _continuityFactor: 0.993
+  _minClipSwitchInterval: 0.3
+  _activeTags: []
   _logClipChangesOnly: 1
 --- !u!4 &2056667551
 Transform:

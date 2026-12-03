@@ -1,0 +1,27 @@
+{
+    "name": "TownsPeople.MotionMatching.Samples.Cinemachine",
+    "rootNamespace": "TownsPeople.MotionMatching.Samples",
+    "references": [
+        "TownsPeople.MotionMatching",
+        "TownsPeople.MotionMatching.Samples",
+        "Unity.InputSystem",
+        "Unity.Cinemachine"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "MM_HAS_CINEMACHINE"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.unity.cinemachine",
+            "expression": "[3.0.0,99.0.0)",
+            "define": "MM_HAS_CINEMACHINE"
+        }
+    ],
+    "noEngineReferences": false
+}
