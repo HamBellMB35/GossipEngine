@@ -33,6 +33,12 @@ namespace TownsPeople.MotionMatching
         /// </summary>
         public bool LoopingOnly { get; set; }
 
+        /// <summary>
+        /// While this is on, poses from idle clips can't be chosen. The player turns it on when the character stands still but wants to move,
+        /// so the search has to pick a moving clip, instead of deciding that a slow step is not worth leaving the idle for.
+        /// </summary>
+        public bool ExcludeIdle { get; set; }
+
         public MotionMatcher(MotionDatabase database)
         {
             _database = database;
@@ -300,6 +306,9 @@ namespace TownsPeople.MotionMatching
 
                 // When we have to land on a loop, poses from one-shot clips are skipped as well.
                 if (LoopingOnly && !_clipLoops[poses[p].ClipIndex]) continue;
+
+                // And when the character has to get moving, the standing-still idles are skipped too.
+                if (ExcludeIdle && _clipIsIdle[poses[p].ClipIndex]) continue;
 
                 // The current pose is allowed a bit more slack, so we shrink the best cost it has to beat the others by.
                 float limit = (p == currentPoseIndex) ? bestCost / Mathf.Max(0.01f, continuityFactor) : bestCost;

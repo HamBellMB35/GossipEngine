@@ -17,6 +17,7 @@ namespace TownsPeople.MotionMatching
     /// The player never reads input itself. It asks an IMotionIntentProvider for the wanted
     /// direction and speed, so any source can drive it.
     /// </summary>
+    [DefaultExecutionOrder(-20)]
     public class MotionMatchingPlayer : MonoBehaviour
     {
         // How many clips can sit in the mixer at the same time: the current one, the ones fading out, and one spare.
@@ -65,9 +66,31 @@ namespace TownsPeople.MotionMatching
         [Tooltip("After the clip changes, we won't switch to another clip for this many seconds, unless a one-shot clip is about to end.")]
         [SerializeField] private float _minClipSwitchInterval = 0.3f;
 
+        [Tooltip("The search ignores a jump to another moment of the clip that is already playing, unless that moment is at least this many seconds away. Short clips like a walk or a strafe loop around on their own, and hopping back and forth inside them shows up as stutter. 0 allows every jump.")]
+        [Min(0f)][SerializeField] private float _sameClipJumpWindow = 1f;
+
+        [Header("Leg solving")]
+        [Tooltip("The animation system can run its own foot solver on top of the clips, bending the knees to keep the feet planted. It can be turned on and off while playing, so the knee pops in the Jitter lines can be compared.")]
+        [SerializeField] private bool _stabilizeFeet = false;
+
+        [Tooltip("Whether every playing clip also applies the animation system's foot IK. Can be switched while playing.")]
+        [SerializeField] private bool _clipFootIK = false;
+
+        [Header("Jitter probe")]
+        [Tooltip("While a movement key is held, prints one line every two seconds with measured numbers about frame times, root movement and pose jumps, so flicker can be told apart by its cause.")]
+        [SerializeField] private bool _logJitter = true;
+
         [Header("Blending")]
+        [Tooltip("Eases the crossfade in and out instead of fading in a straight line. A straight fade makes the legs pop at the start and the end of every transition.")]
+        [SerializeField] private bool _easeBlend = true;
         [Tooltip("How long (seconds) the crossfade between two clips takes. Shorter is snappier, longer is smoother.")]
         [SerializeField] private float _blendTime = 0.2f;
+
+        [Tooltip("The longest crossfade, used when the new pose is a poor match for the one we are leaving. A clean switch uses Blend Time, and the fade stretches toward this the worse the match is.")]
+        [Min(0f)][SerializeField] private float _maxBlendTime = 0.4f;
+
+        [Tooltip("The match cost at which the crossfade starts to stretch, and the cost at which it reaches Max Blend Time. The Console line of every switch shows its cost.")]
+        [SerializeField] private Vector2 _blendCostRange = new Vector2(1f, 5f);
 
         [Header("Clip Style")]
         [Tooltip("The style tags this character has switched on, for example Sneak. Untagged clips are always available, and a tagged clip is only available while one of its tags is listed here.")]
@@ -87,6 +110,12 @@ namespace TownsPeople.MotionMatching
         [Tooltip("The idle the character stands in. It begins in this one, and whenever it comes to rest it settles back into it. The other standing-still loops are left out of the search. Empty means any idle may be picked.")]
         [SerializeField] private AnimationClip _idleClip;
 
+        [Header("Ground")]
+        [Tooltip("On: after the animation has moved the character, we put it back on the ground below it every frame. Clips can drift the height up or down a little, and over time that sinks the character into the floor. Switch it off if the character has a CharacterController or its own ground handling.")]
+        [SerializeField] private bool _keepOnGround = true;
+        [Tooltip("How far above the character's feet we start looking downward for the ground, in metres.")]
+        [Min(0.1f)][SerializeField] private float _groundProbeHeight = 1f;
+
         [Header("Debug")]
         [Tooltip("On: the Console only prints when the playing CLIP changes. Off: it prints every jump.")]
         [SerializeField] private bool _logClipChangesOnly = true;
@@ -97,6 +126,9 @@ namespace TownsPeople.MotionMatching
         private readonly AnimationClipPlayable[] _slotPlayable = new AnimationClipPlayable[SlotCount];
         private readonly bool[] _slotActive = new bool[SlotCount];
         private readonly float[] _slotWeight = new float[SlotCount];
+
+        // The length of the crossfade that is running right now, chosen from the cost of the switch that started it.
+        private float _activeBlendTime;
         private int _current = -1; // The slot that holds the clip we are heading for.
         private int _clip = -1;    // The database clip index of that slot.
 
@@ -113,6 +145,8 @@ namespace TownsPeople.MotionMatching
         private float[] _gizmoRaw;
         private float _searchTimer;
         private float _lastClipSwitchTime = -10f;
+        private float _lastGroundY; // The last ground height we found, kept for the moments when no ground is in reach.
+        private static readonly RaycastHit[] GroundHits = new RaycastHit[8];
         private float _lastCost;
         private int _jumpCount;
         private Vector3 _lastPosition;
@@ -124,6 +158,8 @@ namespace TownsPeople.MotionMatching
         private bool _stopTagActive; // Whether the Stop tag is switched on at this moment.
         private bool _strafeTagActive; // Whether the Strafe tag is switched on at this moment.
         private IMotionFacingProvider _facing;
+        private bool _lockBodyYaw; // True while the player owns the body's turning, so no clip can twist it.
+        private Quaternion _lockedYaw;
         private bool _facingModeNow; // True while a facing source is giving us a facing to keep.
 
         private void Reset()
@@ -160,6 +196,7 @@ namespace TownsPeople.MotionMatching
 
             // The animation moves the character, so root motion has to be on.
             _animator.applyRootMotion = true;
+            _lastGroundY = transform.position.y;
 
             // A looping clip only repeats on its own when its Loop Time import setting is on, so we warn about any mismatch right away.
             for (int i = 0; i < _database.Clips.Count; i++)
@@ -221,6 +258,12 @@ namespace TownsPeople.MotionMatching
         {
             float dt = Time.deltaTime;
             if (dt <= 0f || _current < 0) return;
+            if (_logJitter) SampleScreen();
+
+            // Here we hand the leg solver settings to the animation system every frame, so a change in the Inspector takes effect at once.
+            _animator.stabilizeFeet = _stabilizeFeet;
+            for (int s = 0; s < SlotCount; s++)
+                if (_slotActive[s]) _slotPlayable[s].SetApplyFootIK(_clipFootIK);
 
             // First we measure how fast the character is really moving, smoothed a little so a single frame can't jolt it.
             Vector3 step = transform.position - _lastPosition;
@@ -243,6 +286,10 @@ namespace TownsPeople.MotionMatching
             // With a facing source (player mode) the body is turned to that facing right here, and the clips only have to move it.
             _facingModeNow = _facing != null && _facing.HasFacing;
             if (_facingModeNow) TurnBodyToFacing(dt);
+
+            // We also remember where the body should end up facing this frame, because the animation will try to turn it a little later on.
+            _lockBodyYaw = _facingModeNow;
+            _lockedYaw = transform.rotation;
 
             // Now we decide whether the turn, stop and strafe clips may be considered this frame.
             UpdateTurnGate(desiredDirection, desiredSpeed);
@@ -293,25 +340,46 @@ namespace TownsPeople.MotionMatching
             // If we're leaving a one-shot clip (it's running out, or we're already inside its tail), the next stop has to be a loop,
             // otherwise the search just hops from one stop clip's last frames to another's.
             bool leavingOneShot = oneShotEnding || !_matcher.IsPoseAllowed(currentPose);
+
+            // While something wants to move, the standing-still idles are left out of the search. Otherwise a slow step can look so much like
+            // standing still that the search keeps falling back into the idle and then climbing out of it again, which shows up as twitching.
+            bool holdingMove = desiredSpeed > 0.05f;
+
+            // And if the character is standing in an idle right now, the usual hold-on-to-the-current-pose rules are set aside as well,
+            // because otherwise a slow first step would never beat the idle.
+            bool startingToMove = holdingMove && _measuredSpeed < 0.3f && _matcher.IsIdleClip(_clip);
             _matcher.LoopingOnly = leavingOneShot;
-            int best = _matcher.FindBest(currentPose, oneShotEnding ? 1f : _continuityFactor, out _lastCost);
+            _matcher.ExcludeIdle = holdingMove;
+            int best = _matcher.FindBest(currentPose, (oneShotEnding || startingToMove) ? 1f : _continuityFactor, out _lastCost);
             _matcher.LoopingOnly = false;
+            _matcher.ExcludeIdle = false;
             if (best < 0) return;
 
             // A jump has to be worth it: if the pose we're playing is nearly as good as the best one, we simply keep playing.
             // A one-shot that is ending, or a pose that is no longer allowed, always gets replaced.
-            if (!oneShotEnding && _matcher.IsPoseAllowed(currentPose) && _matcher.CostOf(currentPose) - _lastCost < _switchMargin) return;
+            if (!oneShotEnding && !startingToMove && _matcher.IsPoseAllowed(currentPose) && _matcher.CostOf(currentPose) - _lastCost < _switchMargin) return;
 
             // If the best pose is just where we already are, we keep playing, unless the clip is about to end.
             MotionDatabase.PoseInfo bestInfo = _database.Poses[best];
             bool sameSpot = bestInfo.ClipIndex == _clip && Mathf.Abs(bestInfo.Time - time) < 2f / _database.SampleRate;
             if (sameSpot && !oneShotEnding) return;
 
+            // A jump to another moment of the clip we are already playing has to be a real one. A walk or a strafe loops by itself, and a hop of a
+            // few tenths of a second back or forward inside it is just a stutter, so those are ignored.
+            if (bestInfo.ClipIndex == _clip && !oneShotEnding)
+            {
+                float gap = Mathf.Abs(bestInfo.Time - time);
+                if (entry.Loop) gap = Mathf.Min(gap, clipLength - gap);
+                if (gap < _sameClipJumpWindow) return;
+            }
+
             // To stop clips from flickering, we refuse to change to a DIFFERENT clip again within a short cooldown.
             bool changesClip = bestInfo.ClipIndex != _clip;
-            if (changesClip && !oneShotEnding && Time.time - _lastClipSwitchTime < _minClipSwitchInterval) return;
+            if (changesClip && !oneShotEnding && !startingToMove && Time.time - _lastClipSwitchTime < _minClipSwitchInterval) return;
 
-            // Otherwise we crossfade to the new clip and time.
+            // Otherwise we crossfade to the new clip and time. A poor match gets a longer fade, so the poses have time to meet in the middle.
+            float matchBadness = Mathf.InverseLerp(_blendCostRange.x, Mathf.Max(_blendCostRange.y, _blendCostRange.x + 0.01f), _lastCost);
+            _activeBlendTime = Mathf.Lerp(_blendTime, Mathf.Max(_blendTime, _maxBlendTime), matchBadness);
             string oldName = entry.Clip.name;
             BlendTo(bestInfo.ClipIndex, bestInfo.Time, false);
             _jumpCount++;
@@ -323,7 +391,181 @@ namespace TownsPeople.MotionMatching
             Vector3 logFacing = FlatForward();
             float logFacingYaw = Mathf.Atan2(logFacing.x, logFacing.z) * Mathf.Rad2Deg;
             float logWishYaw = Mathf.Atan2(desiredDirection.x, desiredDirection.z) * Mathf.Rad2Deg;
-            Debug.Log($"<color=lime>[MotionMatchingPlayer]</color> {oldName} -> {newName} @ {bestInfo.Time:F2}s (cost {_lastCost:F2}, speed {_measuredSpeed:F1}/{desiredSpeed:F1}, facing {logFacingYaw:F0} wish {logWishYaw:F0})");
+            Debug.Log($"<color=lime>[MotionMatchingPlayer]</color> {oldName} -> {newName} @ {bestInfo.Time:F2}s (cost {_lastCost:F2}, blend {_activeBlendTime:F2}s, speed {_measuredSpeed:F1}/{desiredSpeed:F1}, facing {logFacingYaw:F0} wish {logWishYaw:F0})");
+        }
+
+        /// <summary>
+        /// In player mode we want the facing to come from the mouse alone. Stop and start clips have a turn built into their root
+        /// motion, and the animation applies it after Update, so here we take the facing we set in Update and put it back. The legs
+        /// still play their steps, but the body no longer swings to one side on the way into the idle.
+        /// </summary>
+        private void LateUpdate()
+        {
+            if (_lockBodyYaw) transform.rotation = _lockedYaw;
+            if (_keepOnGround) KeepOnGround();
+            if (_logJitter) SampleJitter();
+        }
+
+        // Numbers collected over the current two-second window of movement.
+        private int _jitFrames;
+        private float _jitTime, _jitDtMax, _jitStepSum, _jitStepSqSum, _jitStepMax, _jitHipsSum, _jitHipsMax, _jitYawMax;
+        private int _jitJumpsAtStart;
+        private Vector3 _jitLastPos, _jitLastHips;
+        private float _jitLastYaw;
+        private bool _jitHaveLast;
+
+        // What the player actually sees: the hips as seen from the camera, measured at the start of a frame when everything has settled.
+        private Camera _jitCamera;
+        private Vector2 _scrLastPos, _scrLastDelta;
+        private bool _scrHaveLast, _scrHaveDelta;
+        private int _scrFrames, _scrFlipsX, _scrFlipsY;
+        private float _scrMaxPx, _scrSumPx, _jitYMax;
+        private float _jitLastY;
+
+        // The joints we watch for pops: every bone that is big enough to show a jump when it flips.
+        private static readonly HumanBodyBones[] WatchedBones =
+        {
+            HumanBodyBones.Hips, HumanBodyBones.Spine, HumanBodyBones.Chest, HumanBodyBones.Neck, HumanBodyBones.Head,
+            HumanBodyBones.LeftUpperLeg, HumanBodyBones.LeftLowerLeg, HumanBodyBones.LeftFoot,
+            HumanBodyBones.RightUpperLeg, HumanBodyBones.RightLowerLeg, HumanBodyBones.RightFoot,
+            HumanBodyBones.LeftUpperArm, HumanBodyBones.LeftLowerArm, HumanBodyBones.RightUpperArm, HumanBodyBones.RightLowerArm
+        };
+        private Quaternion[] _boneLast;
+        private float _bonePopMax;
+        private int _bonePopFrames, _boneFrames;
+        private HumanBodyBones _bonePopName;
+
+        /// <summary>
+        /// Here we follow the hips on the screen itself. Smooth movement keeps going the same way from frame to frame, while jitter keeps
+        /// reversing, so we count how often the hips change direction on the screen. That count is what separates a shaking camera or a
+        /// flickering pose from honest movement.
+        /// </summary>
+        private void SampleScreen()
+        {
+            if (_lastDesiredSpeed <= 0.05f) { _scrHaveLast = false; _scrHaveDelta = false; return; }
+            if (_jitCamera == null) _jitCamera = Camera.main;
+            Transform hips = _animator.GetBoneTransform(HumanBodyBones.Hips);
+            if (_jitCamera == null || hips == null) return;
+
+            Vector3 view = _jitCamera.WorldToViewportPoint(hips.position);
+            Vector2 px = new Vector2(view.x * Screen.width, view.y * Screen.height);
+
+            if (_scrHaveLast)
+            {
+                Vector2 delta = px - _scrLastPos;
+                _scrFrames++;
+                float length = delta.magnitude;
+                _scrSumPx += length; _scrMaxPx = Mathf.Max(_scrMaxPx, length);
+                if (_scrHaveDelta)
+                {
+                    if (delta.x * _scrLastDelta.x < 0f && Mathf.Abs(delta.x) > 0.05f && Mathf.Abs(_scrLastDelta.x) > 0.05f) _scrFlipsX++;
+                    if (delta.y * _scrLastDelta.y < 0f && Mathf.Abs(delta.y) > 0.05f && Mathf.Abs(_scrLastDelta.y) > 0.05f) _scrFlipsY++;
+                }
+                _scrLastDelta = delta; _scrHaveDelta = true;
+            }
+            _scrLastPos = px; _scrHaveLast = true;
+        }
+
+        /// <summary>
+        /// Every frame that a key is held we note how far the root moved, how far the hips moved relative to the root, how much the body turned
+        /// and how long the frame took. Every two seconds those numbers go to the Console in one line, and then the window starts over.
+        /// </summary>
+        private void SampleJitter()
+        {
+            if (_lastDesiredSpeed <= 0.05f) { _jitHaveLast = false; _jitFrames = 0; return; }
+            Transform hips = _animator.GetBoneTransform(HumanBodyBones.Hips);
+            if (hips == null) return;
+
+            Vector3 pos = transform.position;
+            float yStep = _jitHaveLast ? Mathf.Abs(pos.y - _jitLastY) : 0f;
+            _jitLastY = pos.y;
+            _jitYMax = Mathf.Max(_jitYMax, yStep);
+            Vector3 hipsLocal = transform.InverseTransformPoint(hips.position);
+
+            // Now we look at every watched joint and see how far it turned since the last frame. At hundreds of frames a second even a fast
+            // swing is a fraction of a degree per frame, so a jump of a few degrees at once is a pop.
+            if (_boneLast == null) _boneLast = new Quaternion[WatchedBones.Length];
+            if (_jitHaveLast)
+            {
+                float worstThisFrame = 0f;
+                for (int b = 0; b < WatchedBones.Length; b++)
+                {
+                    Transform bone = _animator.GetBoneTransform(WatchedBones[b]);
+                    if (bone == null) continue;
+                    float turned = Quaternion.Angle(_boneLast[b], bone.localRotation);
+                    if (turned > worstThisFrame) worstThisFrame = turned;
+                    if (turned > _bonePopMax) { _bonePopMax = turned; _bonePopName = WatchedBones[b]; }
+                }
+                _boneFrames++;
+                if (worstThisFrame > 3f) _bonePopFrames++;
+            }
+            for (int b = 0; b < WatchedBones.Length; b++)
+            {
+                Transform bone = _animator.GetBoneTransform(WatchedBones[b]);
+                if (bone != null) _boneLast[b] = bone.localRotation;
+            }
+            float yaw = transform.eulerAngles.y;
+
+            if (_jitHaveLast)
+            {
+                Vector3 flat = pos - _jitLastPos; flat.y = 0f;
+                float step = flat.magnitude;
+                float hipsMove = (hipsLocal - _jitLastHips).magnitude;
+                float yawMove = Mathf.Abs(Mathf.DeltaAngle(yaw, _jitLastYaw));
+                float dt = Time.unscaledDeltaTime;
+
+                if (_jitFrames == 0) _jitJumpsAtStart = _jumpCount;
+                _jitFrames++; _jitTime += dt; _jitDtMax = Mathf.Max(_jitDtMax, dt);
+                _jitStepSum += step; _jitStepSqSum += step * step; _jitStepMax = Mathf.Max(_jitStepMax, step);
+                _jitHipsSum += hipsMove; _jitHipsMax = Mathf.Max(_jitHipsMax, hipsMove);
+                _jitYawMax = Mathf.Max(_jitYawMax, yawMove);
+
+                if (_jitTime >= 2f)
+                {
+                    float meanStep = _jitStepSum / _jitFrames;
+                    float variance = Mathf.Max(0f, _jitStepSqSum / _jitFrames - meanStep * meanStep);
+                    float spread = meanStep > 1e-5f ? Mathf.Sqrt(variance) / meanStep : 0f;
+                    Debug.Log($"<color=orange>[Jitter]</color> {CurrentClipName()}  fps {_jitFrames / _jitTime:F0}  slowest frame {_jitDtMax * 1000f:F0} ms  " +
+                              $"root step mean {meanStep * 1000f:F1} mm max {_jitStepMax * 1000f:F1} mm spread {spread:F2}  " +
+                              $"hips move mean {_jitHipsSum / _jitFrames * 1000f:F1} mm max {_jitHipsMax * 1000f:F1} mm  " +
+                              $"body turn max {_jitYawMax:F2} deg  height step max {_jitYMax * 1000f:F1} mm  LEGS stabilize {(_stabilizeFeet ? "ON" : "off")} footIK {(_clipFootIK ? "ON" : "off")}  JOINT POPS: worst {_bonePopMax:F1} deg ({_bonePopName}), frames over 3 deg {_bonePopFrames}/{_boneFrames}  jumps {_jumpCount - _jitJumpsAtStart}  " +
+                              $"ON SCREEN: hips move mean {(_scrFrames > 0 ? _scrSumPx / _scrFrames : 0f):F2} px max {_scrMaxPx:F1} px, reversals x {(_scrFrames > 0 ? 100f * _scrFlipsX / _scrFrames : 0f):F0}% y {(_scrFrames > 0 ? 100f * _scrFlipsY / _scrFrames : 0f):F0}%");
+                    _bonePopMax = 0f; _bonePopFrames = 0; _boneFrames = 0;
+                    _scrFrames = 0; _scrFlipsX = 0; _scrFlipsY = 0; _scrMaxPx = 0f; _scrSumPx = 0f; _jitYMax = 0f;
+                    _jitFrames = 0; _jitTime = 0f; _jitDtMax = 0f; _jitStepSum = 0f; _jitStepSqSum = 0f; _jitStepMax = 0f;
+                    _jitHipsSum = 0f; _jitHipsMax = 0f; _jitYawMax = 0f;
+                }
+            }
+
+            _jitLastPos = pos; _jitLastHips = hipsLocal; _jitLastYaw = yaw; _jitHaveLast = true;
+        }
+
+        private string CurrentClipName() => _clip >= 0 && _clip < _database.Clips.Count ? _database.Clips[_clip].Clip.name : "?";
+
+        /// <summary>
+        /// Root motion can nudge the height a little with every clip and crossfade, and those nudges pile up until the character sinks into the floor.
+        /// So after the animation has moved us, we look straight down from just above the character, skip anything that belongs to the character itself,
+        /// and set the height to the ground we find. With no ground in reach we simply hold the last height we knew.
+        /// </summary>
+        private void KeepOnGround()
+        {
+            Vector3 position = transform.position;
+            Vector3 origin = position + Vector3.up * _groundProbeHeight;
+            int count = Physics.RaycastNonAlloc(origin, Vector3.down, GroundHits, _groundProbeHeight + 3f, ~0, QueryTriggerInteraction.Ignore);
+
+            // Several things can be hit on the way down, so we keep the nearest one that isn't part of this character.
+            float nearest = float.MaxValue;
+            for (int i = 0; i < count; i++)
+            {
+                RaycastHit hit = GroundHits[i];
+                if (hit.transform.IsChildOf(transform)) continue;
+                if (hit.distance >= nearest) continue;
+                nearest = hit.distance;
+                _lastGroundY = hit.point.y;
+            }
+
+            position.y = _lastGroundY;
+            transform.position = position;
         }
 
         /// <summary>
@@ -526,7 +768,8 @@ namespace TownsPeople.MotionMatching
         /// </summary>
         private void UpdateBlendWeights(float dt)
         {
-            float fade = _blendTime <= 0f ? 1f : dt / _blendTime;
+            float length = _activeBlendTime > 0f ? _activeBlendTime : _blendTime;
+            float fade = length <= 0f ? 1f : dt / length;
             float othersTotal = 0f;
 
             for (int i = 0; i < SlotCount; i++)
@@ -539,8 +782,10 @@ namespace TownsPeople.MotionMatching
                     ReleaseSlot(i);
                     continue;
                 }
-                othersTotal += _slotWeight[i];
-                _mixer.SetInputWeight(i, _slotWeight[i]);
+                // The old clip keeps a plain countdown in _slotWeight, and only the weight we hand to the mixer is eased.
+                float shown = _easeBlend ? _slotWeight[i] * _slotWeight[i] * (3f - 2f * _slotWeight[i]) : _slotWeight[i];
+                othersTotal += shown;
+                _mixer.SetInputWeight(i, shown);
             }
 
             // The current clip takes up whatever weight the older clips have left.
