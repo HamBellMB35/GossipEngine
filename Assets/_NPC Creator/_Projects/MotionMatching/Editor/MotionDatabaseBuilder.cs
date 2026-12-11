@@ -10,7 +10,9 @@ namespace TownsPeople.MotionMatching.EditorTools
     /// feature vector following the map in MotionFeatureLayout.
     ///
     /// For each frame we treat the hips, flattened onto the ground, as the character's root, and
-    /// we work out which way the character faces from the two upper-leg bones. That works whether
+    /// we work out which way the character faces from the root transform the clip itself drives, which is how the clip's author defined
+    /// facing, so a strafing clip reads as moving sideways even when its pelvis and shoulders turn toward the travel direction. If a clip
+    /// leaves the root pointing nowhere useful we fall back to the two upper-leg bones. That works whether
     /// a clip keeps its motion in the hips or in root motion, so both Mixamo "In Place" and
     /// "With Skin" downloads behave.
     /// </summary>
@@ -137,7 +139,9 @@ namespace TownsPeople.MotionMatching.EditorTools
 
                     // Now that this clip's frames are done, we divide the total by the frame count to get its average ground speed.
                     float averageSpeed = speedFrames > 0 ? speedSum / speedFrames : 0f;
-                    Debug.Log($"<color=cyan>[MotionDatabaseBuilder]</color> '{entry.Clip.name}': {speedFrames} poses, average ground speed {averageSpeed:F2} m/s.");
+                    // For loops we also print how far one full cycle travels and how far the first frame sits from the last, so a loop that measured no travel stands out.
+                    string cycleText = entry.Loop ? $", one cycle travels {cycleOffset.magnitude:F2} m over {length:F2} s" : "";
+                    Debug.Log($"<color=cyan>[MotionDatabaseBuilder]</color> '{entry.Clip.name}': {speedFrames} poses, average ground speed {averageSpeed:F2} m/s{cycleText}.");
 
                     // A clip that barely moves is fine for an idle, but for a walk or run it means the travel wasn't captured, so we warn.
                     if (averageSpeed < 0.05f && length > 0.5f)
@@ -204,11 +208,18 @@ namespace TownsPeople.MotionMatching.EditorTools
             // Unity does the posing for us here.
             clip.SampleAnimation(ctx.Instance, time);
 
-            // The character's right side points from the left upper leg to the right one, and we flatten it onto the ground.
-            Vector3 right = ctx.RightUpperLeg.position - ctx.LeftUpperLeg.position;
-            right.y = 0f;
-            // Crossing right with up gives forward in Unity's left-handed system, and we fall back to world forward if the legs overlap.
-            Vector3 forward = Vector3.Cross(right, Vector3.up);
+            // First we ask the root transform which way it points, flattened onto the ground, because that is the facing the clip was authored with.
+            Vector3 forward = ctx.Instance.transform.forward;
+            forward.y = 0f;
+
+            // If the root points straight up or down, we fall back to the line between the upper legs: the right side runs from the left leg to the right one.
+            if (forward.sqrMagnitude < 1e-4f)
+            {
+                Vector3 right = ctx.RightUpperLeg.position - ctx.LeftUpperLeg.position;
+                right.y = 0f;
+                // Crossing right with up gives forward in Unity's left-handed system, and we fall back to world forward if the legs overlap.
+                forward = Vector3.Cross(right, Vector3.up);
+            }
             forward = forward.sqrMagnitude < 1e-6f ? Vector3.forward : forward.normalized;
 
             // Then we pack the positions we need into the snapshot.
@@ -248,9 +259,13 @@ namespace TownsPeople.MotionMatching.EditorTools
         /// <summary>We measure how far the hips travel over one full cycle of the clip, along the ground only.</summary>
         private static Vector3 ComputeCycleOffset(SampleContext ctx, AnimationClip clip)
         {
-            // We take the hips at the very start and at the very end, and subtract.
+            // We take the hips at the very start and at the very end, and subtract. Sampling a looping clip exactly at its end wraps straight
+            // back to its start, which would measure no travel at all, so we sample a hair before the end and then add the small step we left out.
+            const float hair = 0.001f;
             Vector3 start = SampleRaw(ctx, clip, 0f).Hips;
-            Vector3 end = SampleRaw(ctx, clip, clip.length).Hips;
+            Vector3 end = SampleRaw(ctx, clip, clip.length - hair).Hips;
+            Vector3 beforeEnd = SampleRaw(ctx, clip, clip.length - 2f * hair).Hips;
+            end += end - beforeEnd;
             Vector3 offset = end - start;
             // The up and down bob must not pile up from cycle to cycle, so we zero it.
             offset.y = 0f;

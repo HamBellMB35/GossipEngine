@@ -20,9 +20,15 @@ namespace TownsPeople.MotionMatching.EditorTools
         private const string HideMenu = "Tools/Motion Matching/Hide Misleading Direction Clips";
         private const string LoopMenu = "Tools/Motion Matching/Set Loops And Strafe Tags From Names";
         private const string RigMenu = "Tools/Motion Matching/Convert Generic Clips To Humanoid";
+        private const string RestoreRootMenu = "Tools/Motion Matching/Restore Pack Root Settings";
+        private const string PackAvatarMenu = "Tools/Motion Matching/Use Pack Avatar On Clips";
         private const string TwistMenu = "Tools/Motion Matching/Hide Twisting Stop Clips";
         private const string DirectionMenu = "Tools/Motion Matching/Report Clip Directions And Speeds";
         private const string ProbeMenu = "Tools/Motion Matching/Probe Clips That Read As In Place";
+        private const string LegTwistMenu = "Tools/Motion Matching/Flatten Leg Twist In Clips";
+        private const string LegMirrorMenu = "Tools/Motion Matching/Copy One Leg Onto The Other Leg In Clips";
+        private const string LegRestoreMenu = "Tools/Motion Matching/Restore Clips From Before Leg Copy";
+        private const string TwistRestoreMenu = "Tools/Motion Matching/Restore Clips From Before Twist Fix (Original)";
 
         // Below this ground speed (m/s) we call a clip "standing in place", above it we call it "travelling".
         private const float TravelSpeed = 0.3f;
@@ -51,6 +57,141 @@ namespace TownsPeople.MotionMatching.EditorTools
 
             List<ClipReport> reports = BuildReports(database);
             LogReports(database, reports);
+        }
+
+        /// <summary>
+        /// Some earlier fixes switched the Root Transform Rotation and Position (XZ) of the clips to Original, and on the pack's clips that
+        /// made the legs look wrong. Here we go through every model file behind the database and put those two settings back to the
+        /// default, Body Orientation and Center Of Mass, which is how the pack's own clips are set up. Nothing else in the clips changes.
+        /// </summary>
+        [MenuItem(RestoreRootMenu)]
+        private static void RestorePackRootSettings()
+        {
+            MotionDatabase database = FindDatabase();
+            if (database == null) return;
+
+            // First we collect each model file behind the database once.
+            HashSet<string> paths = new HashSet<string>();
+            foreach (MotionDatabase.ClipEntry entry in database.Clips)
+                if (entry.Clip != null) paths.Add(AssetDatabase.GetAssetPath(entry.Clip));
+
+            // Then we look at each file's clip settings and count how many still have an Original setting switched on.
+            List<ModelImporter> toChange = new List<ModelImporter>();
+            foreach (string path in paths)
+            {
+                ModelImporter importer = AssetImporter.GetAtPath(path) as ModelImporter;
+                if (importer == null) continue;
+                ModelImporterClipAnimation[] animations = importer.clipAnimations;
+                if (animations == null) continue;
+                foreach (ModelImporterClipAnimation animation in animations)
+                    if (animation.keepOriginalOrientation || animation.keepOriginalPositionXZ) { toChange.Add(importer); break; }
+            }
+            if (toChange.Count == 0)
+            {
+                EditorUtility.DisplayDialog("Motion Matching", $"Nothing to restore in '{database.name}': no clip has Rotation or Position (XZ) set to Original.", "OK");
+                return;
+            }
+            if (!EditorUtility.DisplayDialog("Motion Matching", $"This sets Root Transform Rotation to Body Orientation and Position (XZ) to Center Of Mass on {toChange.Count} model file(s). Continue?", "Restore", "Cancel"))
+                return;
+
+            // Now each file gets its two settings switched back, and is re-imported once.
+            foreach (ModelImporter importer in toChange)
+            {
+                ModelImporterClipAnimation[] animations = importer.clipAnimations;
+                for (int i = 0; i < animations.Length; i++)
+                {
+                    animations[i].keepOriginalOrientation = false;
+                    animations[i].keepOriginalPositionXZ = false;
+                }
+                importer.clipAnimations = animations;
+                importer.SaveAndReimport();
+            }
+            Debug.Log($"<color=lime>[MotionClipAudit]</color> Put the pack's root settings back on {toChange.Count} model file(s). Now click Build Database.");
+        }
+
+        /// <summary>
+        /// The pack's own clips are set to Copy From Other Avatar, using the avatar inside SkeletonSettings.fbx. Converting the clips to
+        /// Humanoid gave each one an avatar of its own that Unity worked out by itself, and those can map bones differently, which makes the
+        /// legs look wrong. Here we point every model file behind the database back at the pack's avatar, and then link the database to the
+        /// re-imported clips by name.
+        /// </summary>
+        [MenuItem(PackAvatarMenu)]
+        private static void UsePackAvatar()
+        {
+            MotionDatabase database = FindDatabase();
+            if (database == null) return;
+
+            // First we find the pack's avatar inside SkeletonSettings.fbx.
+            Avatar packAvatar = null;
+            foreach (string guid in AssetDatabase.FindAssets("SkeletonSettings"))
+            {
+                string path = AssetDatabase.GUIDToAssetPath(guid);
+                if (!path.EndsWith("SkeletonSettings.fbx")) continue;
+                foreach (Object asset in AssetDatabase.LoadAllAssetsAtPath(path)) if (asset is Avatar found && found.isHuman) packAvatar = found;
+            }
+            if (packAvatar == null)
+            {
+                EditorUtility.DisplayDialog("Motion Matching", "Couldn't find a Humanoid avatar inside SkeletonSettings.fbx. Check that the file is set to Humanoid.", "OK");
+                return;
+            }
+
+            // Then we collect every model file behind the database whose avatar is not already the pack's, and remember which entries use it.
+            Dictionary<string, ModelImporter> files = new Dictionary<string, ModelImporter>();
+            List<(int Index, string Path, string Name)> entries = new List<(int Index, string Path, string Name)>();
+            for (int i = 0; i < database.Clips.Count; i++)
+            {
+                AnimationClip clip = database.Clips[i].Clip;
+                if (clip == null) continue;
+                string path = AssetDatabase.GetAssetPath(clip);
+                ModelImporter importer = AssetImporter.GetAtPath(path) as ModelImporter;
+                if (importer == null) continue;
+                if (importer.animationType == ModelImporterAnimationType.Human && importer.avatarSetup == ModelImporterAvatarSetup.CopyFromOther && importer.sourceAvatar == packAvatar) continue;
+                files[path] = importer;
+                entries.Add((i, path, clip.name));
+            }
+            if (files.Count == 0)
+            {
+                EditorUtility.DisplayDialog("Motion Matching", "Every clip already uses the pack's avatar.", "OK");
+                return;
+            }
+            if (!EditorUtility.DisplayDialog("Motion Matching", $"{files.Count} model file(s) behind '{database.name}' will be set to Humanoid, Copy From Other Avatar, using the pack's avatar. Continue?", "Do it", "Cancel"))
+                return;
+
+            // Now each file is pointed at the pack's avatar and re-imported once.
+            foreach (KeyValuePair<string, ModelImporter> file in files)
+            {
+                file.Value.animationType = ModelImporterAnimationType.Human;
+                file.Value.avatarSetup = ModelImporterAvatarSetup.CopyFromOther;
+                file.Value.sourceAvatar = packAvatar;
+                file.Value.SaveAndReimport();
+            }
+
+            // Finally every entry is pointed at its re-imported clip, matched by name, and a file with only one clip counts as the match.
+            SerializedObject serialized = new SerializedObject(database);
+            SerializedProperty clips = serialized.FindProperty("_clips");
+            int relinked = 0;
+            foreach (var item in entries)
+            {
+                AnimationClip match = null;
+                List<AnimationClip> candidates = new List<AnimationClip>();
+                foreach (Object asset in AssetDatabase.LoadAllAssetsAtPath(item.Path))
+                {
+                    AnimationClip found = asset as AnimationClip;
+                    if (found == null || found.name.StartsWith("__preview__")) continue;
+                    candidates.Add(found);
+                    if (found.name == item.Name) match = found;
+                }
+                if (match == null && candidates.Count == 1) match = candidates[0];
+                if (match == null) continue;
+                clips.GetArrayElementAtIndex(item.Index).FindPropertyRelative("Clip").objectReferenceValue = match;
+                relinked++;
+            }
+            serialized.ApplyModifiedProperties();
+            AssetDatabase.SaveAssets();
+
+            if (relinked < entries.Count)
+                Debug.LogWarning($"<color=yellow>[MotionClipAudit]</color> Re-linked {relinked} of {entries.Count} clips. Any empty Clip slot needs its clip dragged back in.");
+            Debug.Log($"<color=lime>[MotionClipAudit]</color> Pointed {files.Count} model file(s) at the pack's avatar and re-linked {relinked} clip(s). Now click Build Database.");
         }
 
         [MenuItem(FixMenu)]
@@ -599,6 +740,208 @@ namespace TownsPeople.MotionMatching.EditorTools
             finally { Object.DestroyImmediate(instance); }
 
             Debug.Log($"<color=cyan>[MotionClipAudit]</color> Probe of clips that read as in place:\n{log}");
+        }
+
+        /// <summary>
+        /// Some clips carry a wild twist in the thigh and shin of one leg, which shows up as a wobbling knee and foot that is worst around the
+        /// loop point. Here we take the twist curves of both legs and flatten them to zero. It works on the .anim clips you have selected,
+        /// and when none is selected, on the standalone .anim clips of the database. A copy of each clip is kept next to it first.
+        /// </summary>
+        [MenuItem(LegTwistMenu)]
+        public static void FlattenLegTwist()
+        {
+            // First we collect the clips we are allowed to edit: only standalone .anim files, because a clip inside a model file is read-only.
+            List<AnimationClip> clips = new List<AnimationClip>();
+            foreach (Object selected in Selection.objects)
+                if (selected is AnimationClip chosen && AssetDatabase.GetAssetPath(chosen).EndsWith(".anim")) clips.Add(chosen);
+
+            if (clips.Count == 0)
+            {
+                MotionDatabase database = FindDatabase();
+                if (database == null) return;
+                foreach (MotionDatabase.ClipEntry entry in database.Clips)
+                    if (entry.Clip != null && AssetDatabase.GetAssetPath(entry.Clip).EndsWith(".anim") && !clips.Contains(entry.Clip)) clips.Add(entry.Clip);
+            }
+
+            if (clips.Count == 0)
+            {
+                EditorUtility.DisplayDialog("Flatten Leg Twist", "No standalone .anim clips were found. Select a .anim clip in the Project window, or select the database that uses some.", "OK");
+                return;
+            }
+
+            if (!EditorUtility.DisplayDialog("Flatten Leg Twist", $"This sets the thigh and shin twist of both legs to zero in {clips.Count} clip(s). A copy of each clip is saved next to it first. Go ahead?", "Flatten", "Cancel"))
+                return;
+
+            // Now we go clip by clip, keep a copy of the original, and flatten every leg twist curve, noting how big the twist was on each side.
+            StringBuilder log = new StringBuilder();
+            foreach (AnimationClip clip in clips)
+            {
+                string path = AssetDatabase.GetAssetPath(clip);
+                string backupPath = path.Substring(0, path.Length - ".anim".Length) + " (before twist fix).anim";
+                if (AssetDatabase.LoadAssetAtPath<AnimationClip>(backupPath) == null) AssetDatabase.CopyAsset(path, backupPath);
+
+                float leftRange = 0f, rightRange = 0f;
+                int flattened = 0;
+                foreach (EditorCurveBinding binding in AnimationUtility.GetCurveBindings(clip))
+                {
+                    if (!binding.propertyName.Contains("Leg Twist In-Out")) continue;
+
+                    AnimationCurve curve = AnimationUtility.GetEditorCurve(clip, binding);
+                    if (curve == null || curve.length == 0) continue;
+
+                    float low = float.MaxValue, high = float.MinValue;
+                    Keyframe[] flat = new Keyframe[curve.length];
+                    for (int k = 0; k < curve.length; k++)
+                    {
+                        low = Mathf.Min(low, curve[k].value);
+                        high = Mathf.Max(high, curve[k].value);
+                        flat[k] = new Keyframe(curve[k].time, 0f, 0f, 0f);
+                    }
+
+                    if (binding.propertyName.StartsWith("Left")) leftRange = Mathf.Max(leftRange, high - low);
+                    else rightRange = Mathf.Max(rightRange, high - low);
+
+                    AnimationUtility.SetEditorCurve(clip, binding, new AnimationCurve(flat));
+                    flattened++;
+                }
+
+                EditorUtility.SetDirty(clip);
+                log.AppendLine($"{clip.name}: flattened {flattened} twist curves (twist swing before: left {leftRange:F2}, right {rightRange:F2}). Original kept as '{backupPath}'.");
+            }
+
+            AssetDatabase.SaveAssets();
+            Debug.Log($"<color=cyan>[MotionClipAudit]</color> Leg twist flattened. Build the database again so the baked data matches the new clips.\n{log}");
+        }
+
+        /// <summary>
+        /// In a steady walk one leg does what the other leg did half a stride earlier. Some clips have a leg that doesn't, with a
+        /// knee and foot that swing out of step. Here we ask which leg is the good one, take its forward-back swing, knee bend, foot up-down
+        /// and toes curves, and give them to the other leg, shifted by half the clip length. A copy of each clip is kept next to it first.
+        /// </summary>
+        [MenuItem(LegMirrorMenu)]
+        public static void CopyRightLegOntoLeft()
+        {
+            // First we collect the clips we are allowed to edit, the same way the twist tool does.
+            List<AnimationClip> clips = new List<AnimationClip>();
+            foreach (Object selected in Selection.objects)
+                if (selected is AnimationClip chosen && AssetDatabase.GetAssetPath(chosen).EndsWith(".anim")) clips.Add(chosen);
+
+            if (clips.Count == 0)
+            {
+                MotionDatabase database = FindDatabase();
+                if (database == null) return;
+                foreach (MotionDatabase.ClipEntry entry in database.Clips)
+                    if (entry.Clip != null && AssetDatabase.GetAssetPath(entry.Clip).EndsWith(".anim") && !clips.Contains(entry.Clip)) clips.Add(entry.Clip);
+            }
+
+            if (clips.Count == 0)
+            {
+                EditorUtility.DisplayDialog("Copy Right Leg Onto Left", "No standalone .anim clips were found. Select a .anim clip in the Project window, or select the database that uses some.", "OK");
+                return;
+            }
+
+            // Now we ask which leg should be the model. The answer decides which side we read from and which side we write to.
+            int choice = EditorUtility.DisplayDialogComplex("Copy One Leg Onto The Other",
+                $"Which leg looks right? Its swing, knee, foot and toes are copied onto the other leg in {clips.Count} clip(s), so this only suits looping walks and runs. A copy of each clip is saved next to it first. If you already ran this once, use 'Restore Clips From Before Leg Copy' first.",
+                "Right leg is good", "Left leg is good", "Cancel");
+            if (choice == 2) return;
+            string goodSide = choice == 0 ? "Right " : "Left ";
+            string badSide = choice == 0 ? "Left " : "Right ";
+
+            // The four muscles below move the leg forward and back, so the right leg's value can be used as it is, without flipping its sign.
+            string[] muscles = { "Upper Leg Front-Back", "Lower Leg Stretch", "Foot Up-Down", "Toes Up-Down" };
+            StringBuilder log = new StringBuilder();
+
+            foreach (AnimationClip clip in clips)
+            {
+                string path = AssetDatabase.GetAssetPath(clip);
+                string backupPath = path.Substring(0, path.Length - ".anim".Length) + " (before leg copy).anim";
+                if (AssetDatabase.LoadAssetAtPath<AnimationClip>(backupPath) == null) AssetDatabase.CopyAsset(path, backupPath);
+
+                // Now we sample the right leg at every frame of the clip, half a clip length ahead, and write that into the left leg's curve.
+                float length = clip.length;
+                int frames = Mathf.Max(2, Mathf.RoundToInt(length * 30f));
+                int copied = 0;
+
+                foreach (string muscle in muscles)
+                {
+                    EditorCurveBinding rightBinding = EditorCurveBinding.FloatCurve(string.Empty, typeof(Animator), goodSide + muscle);
+                    EditorCurveBinding leftBinding = EditorCurveBinding.FloatCurve(string.Empty, typeof(Animator), badSide + muscle);
+                    AnimationCurve right = AnimationUtility.GetEditorCurve(clip, rightBinding);
+                    if (right == null || right.length < 2) continue;
+
+                    // The right leg curve is read as a loop, so a time past the end wraps around to the start.
+                    float Sample(float time) => right.Evaluate(Mathf.Repeat(time, length));
+
+                    Keyframe[] keys = new Keyframe[frames + 1];
+                    float step = length / frames;
+                    float h = step * 0.5f;
+                    for (int i = 0; i <= frames; i++)
+                    {
+                        float t = i * step;
+                        float ahead = t + length * 0.5f;
+                        float slope = (Sample(ahead + h) - Sample(ahead - h)) / (2f * h);
+                        keys[i] = new Keyframe(t, Sample(ahead), slope, slope);
+                    }
+
+                    // The last key has to land exactly on the first one, so the loop closes without a hitch.
+                    keys[frames].value = keys[0].value;
+                    keys[frames].inTangent = keys[0].outTangent;
+
+                    AnimationUtility.SetEditorCurve(clip, leftBinding, new AnimationCurve(keys));
+                    copied++;
+                }
+
+                EditorUtility.SetDirty(clip);
+                log.AppendLine($"{clip.name}: rebuilt {copied} {badSide.Trim().ToLower()} leg curves from the {goodSide.Trim().ToLower()} leg. Original kept as '{backupPath}'.");
+            }
+
+            AssetDatabase.SaveAssets();
+            Debug.Log($"<color=cyan>[MotionClipAudit]</color> One leg rebuilt from the other. Build the database again so the baked data matches the new clips.\n{log}");
+        }
+
+        /// <summary>
+        /// This puts every clip back to how it was before the leg copy. We load the saved copy and pour its data into the clip,
+        /// which keeps the clip's identity, so the database still finds it.
+        /// </summary>
+        [MenuItem(LegRestoreMenu)]
+        public static void RestoreBeforeLegCopy() => RestoreFromCopy(" (before leg copy).anim");
+
+        /// <summary>The same restore, but all the way back to the original clip, from before the twist was flattened.</summary>
+        [MenuItem(TwistRestoreMenu)]
+        public static void RestoreBeforeTwistFix() => RestoreFromCopy(" (before twist fix).anim");
+
+        private static void RestoreFromCopy(string suffix)
+        {
+            List<AnimationClip> clips = new List<AnimationClip>();
+            foreach (Object selected in Selection.objects)
+                if (selected is AnimationClip chosen && AssetDatabase.GetAssetPath(chosen).EndsWith(".anim")) clips.Add(chosen);
+
+            if (clips.Count == 0)
+            {
+                MotionDatabase database = FindDatabase();
+                if (database == null) return;
+                foreach (MotionDatabase.ClipEntry entry in database.Clips)
+                    if (entry.Clip != null && AssetDatabase.GetAssetPath(entry.Clip).EndsWith(".anim") && !clips.Contains(entry.Clip)) clips.Add(entry.Clip);
+            }
+
+            StringBuilder log = new StringBuilder();
+            foreach (AnimationClip clip in clips)
+            {
+                string path = AssetDatabase.GetAssetPath(clip);
+                string backupPath = path.Substring(0, path.Length - ".anim".Length) + suffix;
+                AnimationClip backup = AssetDatabase.LoadAssetAtPath<AnimationClip>(backupPath);
+                if (backup == null) continue;
+
+                string keepName = clip.name;
+                EditorUtility.CopySerialized(backup, clip);
+                clip.name = keepName;
+                EditorUtility.SetDirty(clip);
+                log.AppendLine($"{keepName}: restored from '{backupPath}'.");
+            }
+
+            AssetDatabase.SaveAssets();
+            Debug.Log($"<color=cyan>[MotionClipAudit]</color> Restore finished. Build the database again.\n{(log.Length > 0 ? log.ToString() : "No clip had a saved copy with that name next to it.")}");
         }
 
         // The audit needs a database to look at: the selected one, or else the first one in the project.

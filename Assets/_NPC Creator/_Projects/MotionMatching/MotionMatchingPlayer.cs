@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+using System.Text.RegularExpressions;
 using UnityEngine;
 using UnityEngine.Animations;
 using UnityEngine.Playables;
@@ -31,6 +33,10 @@ namespace TownsPeople.MotionMatching
 
         // Clips with this tag (sideways and backward steps) are offered only while the character faces one way and moves another.
         private const string StrafeTag = "Strafe";
+
+        // A clip carrying this tag is a turn on the spot. The matcher never picks it, because the tag is never switched on for the search;
+        // the player plays it itself when the character is standing still and the aim has swung far enough away from the body.
+        private const string TurnInPlaceTag = "TurnInPlace";
 
         [Header("References")]
         [Tooltip("The built Motion Database the search looks through.")]
@@ -106,6 +112,24 @@ namespace TownsPeople.MotionMatching
         [Tooltip("How fast the body turns to the wanted facing, in degrees per second.")]
         [Min(0f)][SerializeField] private float _facingTurnSpeed = 540f;
 
+        [Tooltip("On: while standing still, a big enough swing of the aim plays a turn-on-the-spot clip (a clip tagged TurnInPlace in the database) and lets the clip turn the body, instead of swivelling it with the feet planted. Off: the body always swivels.")]
+        [SerializeField] private bool _turnInPlace = true;
+
+        [Tooltip("How many degrees the aim has to be away from the body, while standing still, before a turn clip plays. Smaller gaps are closed by the smooth swivel.")]
+        [Range(20f, 120f)][SerializeField] private float _turnInPlaceAngle = 50f;
+
+        [Tooltip("While standing still and Turn In Place is on, the body only swivels at this many degrees per second, so the aim can swing out to the Turn In Place Angle and a turn clip gets to play. 0 means no swivel at all while standing: only the clips turn the body. Walking always uses Facing Turn Speed.")]
+        [Min(0f)][SerializeField] private float _standingSwivelSpeed = 0f;
+
+        [Tooltip("How long, in seconds, the crossfade from a turn clip back into the idle takes. Longer hides a step or a pose jump at the end of the turn.")]
+        [Min(0f)][SerializeField] private float _turnExitBlend = 0.35f;
+
+        [Tooltip("The speed, in degrees per second, the body turns at when it sets off from standing, which closes whatever angle a turn clip left behind. It rises to Facing Turn Speed as the character gets up to walking pace, so a fast mouse swing while walking is still followed closely.")]
+        [Min(0f)][SerializeField] private float _startMoveTurnSpeed = 120f;
+
+        [Tooltip("How far through a turn clip it has to be, from 0 to 1, before a movement key is allowed to cut it short. Pressing W or S earlier than that makes the character finish the pivot first, so the body has already turned most of the way and there is little left to swivel.")]
+        [Range(0f, 1f)][SerializeField] private float _turnCommitFraction = 0.6f;
+
         [Header("Idle")]
         [Tooltip("The idle the character stands in. It begins in this one, and whenever it comes to rest it settles back into it. The other standing-still loops are left out of the search. Empty means any idle may be picked.")]
         [SerializeField] private AnimationClip _idleClip;
@@ -117,6 +141,12 @@ namespace TownsPeople.MotionMatching
         [Min(0.1f)][SerializeField] private float _groundProbeHeight = 1f;
 
         [Header("Debug")]
+        [Tooltip("Draws the cyan spheres that show the path the character is predicted to follow.")]
+        [SerializeField] private bool _showPathGizmos = true;
+
+        [Tooltip("Shows the text panel in the top left corner of the Game view.")]
+        [SerializeField] private bool _showPanel = true;
+
         [Tooltip("On: the Console only prints when the playing CLIP changes. Off: it prints every jump.")]
         [SerializeField] private bool _logClipChangesOnly = true;
 
@@ -161,6 +191,19 @@ namespace TownsPeople.MotionMatching
         private bool _lockBodyYaw; // True while the player owns the body's turning, so no clip can twist it.
         private Quaternion _lockedYaw;
         private bool _facingModeNow; // True while a facing source is giving us a facing to keep.
+
+        // The turn-on-the-spot clips found in the database: the clip index and how far it turns, negative for left and positive for right.
+        private readonly List<KeyValuePair<int, float>> _turnClips = new List<KeyValuePair<int, float>>();
+        private bool _turningInPlace; // True while one of those clips is playing and in charge of the body's rotation.
+        private float _swingGap;      // The gap between the aim and the body, counted the way the mouse swung: 280 degrees to the right stays 280, it doesn't flip to 80 to the left.
+        private float _lastAimYaw;    // Where the aim pointed on the last frame, so we can add up how far it swung.
+        private float _lastBodyYaw;   // Where the body pointed on the last frame, so a turn clip's rotation can be taken off the gap.
+        private bool _swingReady;     // False until the first frame has given us something to compare with.
+        private bool _settlingTurn;   // True while the body is closing the angle it set off with at the slow pace, until that angle is gone.
+        private float _turnUnlockUntil; // Until this moment the body is left to the fading turn clip, so its last bit of rotation isn't cut off.
+        private float _turnStartTime; // When the turn clip that is playing began, so a stuck turn can be cut short.
+        private float _turnAimError;   // The last gap between the aim and the body that the turn check measured, for the panel.
+        private bool _turnStanding;    // Whether the last check counted the character as standing in an idle, for the panel.
 
         private void Reset()
         {
@@ -219,6 +262,7 @@ namespace TownsPeople.MotionMatching
             _turnTagActive = _turnClipAngle <= 0f;
             _stopTagActive = true;
             ApplyTags();
+            CollectTurnClips();
 
             // If an idle was chosen, the matcher is told before the first search, so the character begins standing in it.
             ApplyPreferredIdle();
@@ -285,11 +329,45 @@ namespace TownsPeople.MotionMatching
 
             // With a facing source (player mode) the body is turned to that facing right here, and the clips only have to move it.
             _facingModeNow = _facing != null && _facing.HasFacing;
-            if (_facingModeNow) TurnBodyToFacing(dt);
+            if (_facingModeNow)
+            {
+                UpdateTurnInPlace();
+                if (!_turningInPlace)
+                {
+                    // A standing character with turn clips to use lets the aim swing out first, so the clip does the turning and the swivel stays slow.
+                    bool holdBody = _turnInPlace && _turnClips.Count > 0 && _turnStanding && _lastDesiredSpeed <= 0.05f;
+                    float swivelSpeed = _facingTurnSpeed;
+                    if (holdBody)
+                    {
+                        swivelSpeed = _standingSwivelSpeed;
+                        _settlingTurn = false;
+                    }
+                    else if (_turnInPlace && _turnClips.Count > 0)
+                    {
+                        // Setting off with an angle left over, the body closes it at the slow pace and keeps that pace until the angle is gone,
+                        // so the turn stays as unhurried as the steps and doesn't speed up as the walk gets going.
+                        Vector3 aim = _facing.DesiredFacing;
+                        aim.y = 0f;
+                        float gapNow = aim.sqrMagnitude > 1e-4f ? Mathf.Abs(Vector3.SignedAngle(FlatForward(), aim.normalized, Vector3.up)) : 0f;
+                        if (!_settlingTurn && _lastDesiredSpeed > 0.05f && _measuredSpeed < 0.6f && gapNow > 8f) _settlingTurn = true;
+                        if (_settlingTurn && (gapNow < 8f || _lastDesiredSpeed <= 0.05f)) _settlingTurn = false;
+
+                        swivelSpeed = _settlingTurn
+                            ? _startMoveTurnSpeed
+                            : Mathf.Lerp(_startMoveTurnSpeed, _facingTurnSpeed, Mathf.InverseLerp(0.3f, 1.5f, _measuredSpeed));
+                    }
+                    if (Time.time >= _turnUnlockUntil) TurnBodyToFacing(dt, swivelSpeed);
+                }
+            }
 
             // We also remember where the body should end up facing this frame, because the animation will try to turn it a little later on.
-            _lockBodyYaw = _facingModeNow;
+            // A movement key takes the body back straight away, so nothing but the swivel turns it once we are walking.
+            if (_lastDesiredSpeed > 0.05f) _turnUnlockUntil = 0f;
+            _lockBodyYaw = _facingModeNow && !_turningInPlace && Time.time >= _turnUnlockUntil;
             _lockedYaw = transform.rotation;
+
+            // While a turn clip is playing it owns the body and the search waits, so nothing can cut the turn short.
+            if (_turningInPlace) return;
 
             // Now we decide whether the turn, stop and strafe clips may be considered this frame.
             UpdateTurnGate(desiredDirection, desiredSpeed);
@@ -381,6 +459,16 @@ namespace TownsPeople.MotionMatching
             float matchBadness = Mathf.InverseLerp(_blendCostRange.x, Mathf.Max(_blendCostRange.y, _blendCostRange.x + 0.01f), _lastCost);
             _activeBlendTime = Mathf.Lerp(_blendTime, Mathf.Max(_blendTime, _maxBlendTime), matchBadness);
             string oldName = entry.Clip.name;
+
+            // Leaving a turn clip gets a longer crossfade, and the body stays in the turn clip's hands until that fade is over, so the end of its rotation isn't cut off.
+            if (_matcher.ClipHasTag(_clip, TurnInPlaceTag))
+            {
+                _activeBlendTime = Mathf.Max(_activeBlendTime, _turnExitBlend);
+
+                // The body is only left to the fading turn clip when we are staying put. Walking off, the walk clips would add their own turning
+                // while it is unlocked, and the lock and the swivel would then pull the body back in one go.
+                if (desiredSpeed <= 0.05f) _turnUnlockUntil = Time.time + _activeBlendTime + 0.05f;
+            }
             BlendTo(bestInfo.ClipIndex, bestInfo.Time, false);
             _jumpCount++;
             if (changesClip) _lastClipSwitchTime = Time.time;
@@ -613,16 +701,129 @@ namespace TownsPeople.MotionMatching
         }
 
         /// <summary>
-        /// Now we turn the body toward the facing the source asks for, at a limited speed. The clips' own rotation is tiny for
-        /// walking and strafing, so this is what really aims the character, the same way a third-person shooter does it.
+        /// Here we go through the database once and note every clip tagged TurnInPlace. The side comes from the name (Lt or Rt, Left or Right)
+        /// and the size of the turn from the number in it, so A_IdleLt_90_Turn is a 90 degree turn to the left.
         /// </summary>
-        private void TurnBodyToFacing(float dt)
+        private void CollectTurnClips()
+        {
+            _turnClips.Clear();
+            for (int i = 0; i < _database.Clips.Count; i++)
+            {
+                AnimationClip clip = _database.Clips[i].Clip;
+                if (clip == null || !_matcher.ClipHasTag(i, TurnInPlaceTag)) continue;
+
+                float side = 0f;
+                if (Regex.IsMatch(clip.name, "Lt|Left")) side = -1f;
+                else if (Regex.IsMatch(clip.name, "Rt|Right")) side = 1f;
+                Match number = Regex.Match(clip.name, "\\d+");
+                if (side == 0f || !number.Success) continue;
+
+                _turnClips.Add(new KeyValuePair<int, float>(i, side * float.Parse(number.Value)));
+            }
+        }
+
+        /// <summary>
+        /// Here we add up how far the aim swung and how far the body turned since the last frame, so the gap between them keeps its direction
+        /// even past 180 degrees. Whenever the plain short-way angle disagrees with it by anything other than whole turns, we pull it back in line.
+        /// </summary>
+        private void UpdateSwingGap()
         {
             Vector3 wanted = _facing.DesiredFacing;
             wanted.y = 0f;
             if (wanted.sqrMagnitude < 1e-4f) return;
+
+            float aimYaw = Mathf.Atan2(wanted.x, wanted.z) * Mathf.Rad2Deg;
+            float bodyYaw = transform.eulerAngles.y;
+            float shortWay = Vector3.SignedAngle(FlatForward(), wanted.normalized, Vector3.up);
+
+            if (!_swingReady)
+            {
+                _swingGap = shortWay;
+                _swingReady = true;
+            }
+            else
+            {
+                _swingGap += Mathf.DeltaAngle(_lastAimYaw, aimYaw) - Mathf.DeltaAngle(_lastBodyYaw, bodyYaw);
+                _swingGap = shortWay + 360f * Mathf.Round((_swingGap - shortWay) / 360f);
+            }
+            _lastAimYaw = aimYaw;
+            _lastBodyYaw = bodyYaw;
+        }
+
+        /// <summary>
+        /// Now we decide whether the character should step round on the spot. While one of those clips plays we leave it alone until it is
+        /// nearly done, or until the player asks to move. When nothing is playing, we look at how far the aim is from the body, and if the
+        /// character is standing in an idle and the gap is big enough, we play the turn clip that comes closest to that gap.
+        /// </summary>
+        private void UpdateTurnInPlace()
+        {
+            if (!_turnInPlace || _turnClips.Count == 0)
+            {
+                _turningInPlace = false;
+                return;
+            }
+
+            // Every frame we keep the swing gap up to date, even while a turn clip is playing, so it is right when the turn ends.
+            UpdateSwingGap();
+
+            // A turn that is running ends near its last moments, and the normal search then takes over and settles into the idle.
+            if (_turningInPlace)
+            {
+                // The turn also ends if it has run for longer than its clip, in case the clock never reaches the end.
+                float clipLength = _database.Clips[_clip].Clip.length;
+                float clipTime = CurrentLocalTime();
+                bool nearlyDone = clipTime >= clipLength - _blendTime - 0.02f || Time.time - _turnStartTime > clipLength + 0.5f;
+
+                // A movement key only cuts the turn short once the clip is far enough along, so the body has mostly turned by then.
+                bool wantsToMove = _lastDesiredSpeed > 0.05f && clipTime >= clipLength * _turnCommitFraction;
+                if (!nearlyDone && !wantsToMove) return;
+                _turningInPlace = false;
+                _searchTimer = _searchInterval;
+                Debug.Log($"<color=lime>[MotionMatchingPlayer]</color> turn on the spot finished after {Time.time - _turnStartTime:F2}s, body is {Vector3.SignedAngle(FlatForward(), _facing.DesiredFacing, Vector3.up):F0} deg from the aim");
+                return;
+            }
+
+            // Otherwise we only turn on the spot while standing in an idle with no key held.
+            _turnStanding = _lastDesiredSpeed <= 0.05f && _measuredSpeed < 0.3f && _matcher.IsIdleClip(_clip);
+
+            // The gap counts the way the mouse swung, so a swing past 180 degrees to the right turns right and not the short way round to the left.
+            float error = _swingGap;
+            _turnAimError = error;
+            if (!_turnStanding || Mathf.Abs(error) < _turnInPlaceAngle) return;
+
+            // We take the turn clip whose angle is closest to the gap, on the right side.
+            int best = -1;
+            float bestDifference = float.MaxValue;
+            foreach (KeyValuePair<int, float> turn in _turnClips)
+            {
+                if (Mathf.Sign(turn.Value) != Mathf.Sign(error)) continue;
+                float difference = Mathf.Abs(turn.Value - error);
+                if (difference < bestDifference) { bestDifference = difference; best = turn.Key; }
+            }
+            if (best < 0) return;
+
+            _activeBlendTime = _blendTime;
+            string oldName = _database.Clips[_clip].Clip.name;
+            BlendTo(best, 0f, false);
+            _turningInPlace = true;
+            _turnStartTime = Time.time;
+            _lastClipSwitchTime = Time.time;
+            _jumpCount++;
+            Debug.Log($"<color=lime>[MotionMatchingPlayer]</color> {oldName} -> {_database.Clips[best].Clip.name} (turn on the spot, aim is {error:F0} deg off the body)");
+        }
+
+        /// <summary>
+        /// Now we turn the body toward the facing the source asks for, at a limited speed. The clips' own rotation is tiny for
+        /// walking and strafing, so this is what really aims the character, the same way a third-person shooter does it.
+        /// </summary>
+        private void TurnBodyToFacing(float dt, float speed)
+        {
+            if (speed <= 0f) return;
+            Vector3 wanted = _facing.DesiredFacing;
+            wanted.y = 0f;
+            if (wanted.sqrMagnitude < 1e-4f) return;
             Quaternion target = Quaternion.LookRotation(wanted.normalized, Vector3.up);
-            transform.rotation = Quaternion.RotateTowards(transform.rotation, target, _facingTurnSpeed * dt);
+            transform.rotation = Quaternion.RotateTowards(transform.rotation, target, speed * dt);
         }
 
         /// <summary>Other code can hand us its own facing source while the game runs. Passing null goes back to NPC mode.</summary>
@@ -798,7 +999,7 @@ namespace TownsPeople.MotionMatching
 
         private void OnGUI()
         {
-            if (_database == null || _current < 0) return;
+            if (!_showPanel || _database == null || _current < 0) return;
 
             // Now we gather everything worth knowing about this frame, so a misbehaving character can be diagnosed from one panel.
             string clipName = _database.Clips[_clip].Clip != null ? _database.Clips[_clip].Clip.name : "?";
@@ -823,6 +1024,7 @@ namespace TownsPeople.MotionMatching
                 $"Wish: dir {_lastDesiredDirection.x:F2},{_lastDesiredDirection.z:F2}   speed {_lastDesiredSpeed:F2}\n" +
                 $"Commanded: {_commandedSpeed:F2}   Measured: {_measuredSpeed:F2}   Animator delta: {animatorSpeed:F2} m/s\n" +
                 $"Facing: {facingYaw:F0} deg   Wish: {wishYaw:F0} deg   Off by: {yawError:F0} deg\n" +
+                $"Turn on the spot: {(_turnInPlace ? "on" : "off")}, {_turnClips.Count} clip(s), playing {(_turningInPlace ? "YES" : "no")}, standing {(_turnStanding ? "yes" : "no")}, aim gap {_turnAimError:F0} deg\n" +
                 $"Gates: Turn {(_turnTagActive ? "ON" : "off")}   Stop {(_stopTagActive ? "ON" : "off")}   Strafe {(_strafeTagActive ? "ON" : "off")}\n" +
                 $"Intent: {intentName}\n" +
                 $"Root motion: {_animator.applyRootMotion}   Controller: {controllerName}\n" +
@@ -851,6 +1053,7 @@ namespace TownsPeople.MotionMatching
         private void OnDrawGizmos()
         {
             // We draw the predicted future path as small spheres, predicted fresh every frame so they stay smooth.
+            if (!_showPathGizmos) return;
             if (_desiredRaw == null || _database == null || !_database.IsBuilt || _database.Dimension != _desiredRaw.Length) return;
             if (_gizmoRaw == null || _gizmoRaw.Length != _database.Dimension) _gizmoRaw = new float[_database.Dimension];
             Vector3 heading = FlatForward();

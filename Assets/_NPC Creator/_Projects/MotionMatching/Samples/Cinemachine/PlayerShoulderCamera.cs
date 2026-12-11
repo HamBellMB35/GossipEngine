@@ -37,6 +37,18 @@ namespace TownsPeople.MotionMatching.Samples
 
         [SerializeField] private float _fieldOfView = 55f;
 
+        [Header("Original Settings")]
+        [Tooltip("Ticked: the camera ignores the values above and uses the original ones (pivot 1.5, shoulder 0.5 / -0.15, arm 0.35, distance 2.4, damping 0.05 / 0.1 / 0.1, field of view 55). Unticked: it uses your values above. Your values stay untouched either way.")]
+        [SerializeField] private bool _useOriginalSettings = false;
+
+        // The values the camera shipped with, kept in code so they can always be brought back.
+        private const float OriginalPivotHeight = 1.5f;
+        private static readonly Vector3 OriginalShoulderOffset = new Vector3(0.5f, -0.15f, 0f);
+        private const float OriginalArmLength = 0.35f;
+        private const float OriginalDistance = 2.4f;
+        private static readonly Vector3 OriginalDamping = new Vector3(0.05f, 0.1f, 0.1f);
+        private const float OriginalFieldOfView = 55f;
+
         [Header("Shoulder")]
         [SerializeField] private ShoulderSide _side = ShoulderSide.Right;
 
@@ -47,7 +59,9 @@ namespace TownsPeople.MotionMatching.Samples
         [Min(0.01f)][SerializeField] private float _switchTime = 0.25f;
 
         private Transform _target;
+        private float _pivotNow; // The height above the character's feet the target sits at, from whichever settings are in use.
         private CinemachineThirdPersonFollow _follow;
+        private CinemachineCamera _virtualCamera;
         private float _sideValue;
         private float _sideVelocity;
 
@@ -61,25 +75,20 @@ namespace TownsPeople.MotionMatching.Samples
                 return;
             }
 
-            // The target is a child of the character, at head height, and its rotation is set every frame from the mouse.
+            // The target is its own object, not a child of the character. A child would be turned along with the character every time the
+            // animation nudges the body's rotation and the player puts it back, and the camera would flicker between the two. Each frame we
+            // place it at head height above the character and aim it from the mouse, in LateUpdate.
             GameObject targetObject = new GameObject("ShoulderCameraTarget");
             _target = targetObject.transform;
-            _target.SetParent(transform, false);
-            _target.localPosition = new Vector3(0f, _pivotHeight, 0f);
+            _target.position = transform.position + Vector3.up * _pivotHeight;
 
             // The Cinemachine camera lives on its own object, so the character's movement doesn't drag it around.
             GameObject cameraObject = new GameObject("PlayerShoulderCamera (Cinemachine)");
-            CinemachineCamera virtualCamera = cameraObject.AddComponent<CinemachineCamera>();
-            virtualCamera.Follow = _target;
-            LensSettings lens = virtualCamera.Lens;
-            lens.FieldOfView = _fieldOfView;
-            virtualCamera.Lens = lens;
+            _virtualCamera = cameraObject.AddComponent<CinemachineCamera>();
+            _virtualCamera.Follow = _target;
 
             _follow = cameraObject.AddComponent<CinemachineThirdPersonFollow>();
-            _follow.ShoulderOffset = _shoulderOffset;
-            _follow.VerticalArmLength = _armLength;
-            _follow.CameraDistance = _distance;
-            _follow.Damping = _damping;
+            ApplySettings();
 
             _sideValue = _side == ShoulderSide.Right ? 1f : 0f;
             _follow.CameraSide = _sideValue;
@@ -94,16 +103,42 @@ namespace TownsPeople.MotionMatching.Samples
 
         private void OnDestroy()
         {
-            // The camera object sits outside the character, so it has to be cleaned up here.
+            // The camera object and its target sit outside the character, so they have to be cleaned up here.
             if (_follow != null) Destroy(_follow.gameObject);
+            if (_target != null) Destroy(_target.gameObject);
+        }
+
+        /// <summary>
+        /// Here we take either the original values or the ones from the Inspector and hand them to the camera, so a change made while
+        /// playing shows up at once. The shoulder side is handled separately in Update.
+        /// </summary>
+        private void ApplySettings()
+        {
+            bool original = _useOriginalSettings;
+            float pivotHeight = original ? OriginalPivotHeight : _pivotHeight;
+            Vector3 shoulderOffset = original ? OriginalShoulderOffset : _shoulderOffset;
+            float armLength = original ? OriginalArmLength : _armLength;
+            float distance = original ? OriginalDistance : _distance;
+            Vector3 damping = original ? OriginalDamping : _damping;
+            float fieldOfView = original ? OriginalFieldOfView : _fieldOfView;
+
+            _pivotNow = pivotHeight;
+            _follow.ShoulderOffset = shoulderOffset;
+            _follow.VerticalArmLength = armLength;
+            _follow.CameraDistance = distance;
+            _follow.Damping = damping;
+
+            LensSettings lens = _virtualCamera.Lens;
+            lens.FieldOfView = fieldOfView;
+            _virtualCamera.Lens = lens;
         }
 
         private void Update()
         {
             if (_target == null) return;
 
-            // The target looks where the camera should look: the aim plus any orbit swing, tilted by the pitch.
-            _target.rotation = Quaternion.Euler(_intent.CameraPitch, _intent.CameraYaw, 0f);
+            // The settings are handed over every frame, so changing a value in the Inspector while playing takes effect straight away.
+            ApplySettings();
 
             // The shoulder key swaps the side, and the camera slides there instead of jumping.
             Keyboard keyboard = Keyboard.current;
@@ -113,6 +148,16 @@ namespace TownsPeople.MotionMatching.Samples
             float wanted = _side == ShoulderSide.Right ? 1f : 0f;
             _sideValue = Mathf.SmoothDamp(_sideValue, wanted, ref _sideVelocity, _switchTime);
             _follow.CameraSide = _sideValue;
+        }
+
+        /// <summary>
+        /// Here the target is placed after the character has moved and been turned for this frame: at head height above it, looking where the
+        /// camera should look, which is the aim plus any orbit swing, tilted by the pitch.
+        /// </summary>
+        private void LateUpdate()
+        {
+            if (_target == null) return;
+            _target.SetPositionAndRotation(transform.position + Vector3.up * _pivotNow, Quaternion.Euler(_intent.CameraPitch, _intent.CameraYaw, 0f));
         }
 
         /// <summary>Puts the camera on the given shoulder.</summary>
